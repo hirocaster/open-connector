@@ -2,6 +2,7 @@ import type { ActionDefinition, JsonSchema } from "../../core/types.ts";
 
 import { s } from "../../core/json-schema.ts";
 import { defineProviderAction } from "../../core/provider-definition.ts";
+import { withingsActivityFields } from "./constants.ts";
 
 const service = "withings";
 
@@ -25,6 +26,9 @@ const measurementSchema = s.object(
     ),
     timestamp: unixSeconds,
     groupId: s.nullableInteger("The Withings measure group identifier shared by measurements taken together."),
+    attribution: s.nullableInteger(
+      "Withings' attribution code for the group: 0 device reading for this user, 2 manual entry, 5 automatic blood-pressure value, 7 user-confirmed, 15 guided-condition measurement. Groups attributed to another user (1) are left out of the response.",
+    ),
     meastype: measureType,
     name: s.string(
       "The human-readable measurement name reported by Withings, or a generic label for an unmapped type.",
@@ -36,7 +40,7 @@ const measurementSchema = s.object(
       "The measured value already scaled by the exponent Withings reports, in the unit named above. For example 72400 with exponent -3 is returned as 72.4.",
     ),
   },
-  { optional: ["measuredAt", "groupId", "unit"] },
+  { optional: ["measuredAt", "groupId", "attribution", "unit"] },
 );
 
 const activitySchema = s.object(
@@ -108,19 +112,10 @@ const profileSchema = s.object(
 const measurementsInput: JsonSchema = s.object(
   "The body measurement query. Provide either a date window or an incremental `lastupdate` cursor, not both.",
   {
-    meastype: s.optional(
-      s.integer({
-        minimum: 1,
-        description:
-          "Return only this one measurement type: 1 weight (kg), 4 height (m), 5 fat free mass (kg), 6 fat ratio (%), 8 fat mass weight (kg), 76 muscle mass (kg), 77 hydration (kg), 88 bone mass (kg), 11 heart pulse (bpm), 9/10 diastolic/systolic blood pressure (mmHg), 54 SpO2 (%).",
-      }),
-    ),
     meastypes: s.optional(
-      s.array(
-        "The measurement types to return. Omit both this and `meastype` to return every type Withings has for the account.",
-        measureType,
-        { itemDescription: "One Withings measurement type." },
-      ),
+      s.array("The measurement types to return. Omit to return every type Withings has for the account.", measureType, {
+        itemDescription: "One Withings measurement type.",
+      }),
     ),
     startdate: s.optional(unixSeconds),
     enddate: s.optional(s.nonNegativeInteger("The end of the measurement window as a UNIX timestamp in seconds.")),
@@ -145,7 +140,7 @@ const measurementsInput: JsonSchema = s.object(
 );
 
 const activityInput: JsonSchema = s.object(
-  "The activity query. Provide either a date range or an incremental `lastupdate` cursor, not both.",
+  "The activity query. Provide a startDate and endDate range, or a lastupdate cursor, not both.",
   {
     startDate: s.optional(s.date("The first day to return activity for, as YYYY-MM-DD.")),
     endDate: s.optional(s.date("The last day to return activity for, as YYYY-MM-DD.")),
@@ -161,29 +156,13 @@ const activityInput: JsonSchema = s.object(
     ),
     dataFields: s.optional(
       s.array(
-        "The activity fields to return. Omit to return the fields this connector normalizes.",
-        s.stringEnum([
-          "steps",
-          "distance",
-          "elevation",
-          "soft",
-          "moderate",
-          "intense",
-          "active",
-          "calories",
-          "totalcalories",
-          "hr_average",
-          "hr_min",
-          "hr_max",
-          "hr_zone_0",
-          "hr_zone_1",
-          "hr_zone_2",
-          "hr_zone_3",
-        ]),
+        "The activity fields to return. Only fields this connector normalizes are accepted, so every requested field appears in the response. Omit to return all of them.",
+        s.stringEnum(withingsActivityFields),
         { itemDescription: "One Withings activity data field name." },
       ),
     ),
   },
+  { anyOf: [{ required: ["startDate", "endDate"] }, { required: ["lastupdate"] }] },
 );
 
 /**

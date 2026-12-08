@@ -5,7 +5,14 @@ import type {
 } from "../../oauth/oauth-token.ts";
 import type { ProviderOAuthRuntime } from "../../oauth/oauth-token.ts";
 
-import { compactObject, optionalNumber, optionalRecord, optionalString } from "../../core/cast.ts";
+import {
+  compactObject,
+  optionalNumber,
+  optionalNumberLike,
+  optionalRecord,
+  optionalScalarString,
+  optionalString,
+} from "../../core/cast.ts";
 import { expiresAtFromLifetime } from "../../oauth/oauth-token.ts";
 import {
   createProviderTimeout,
@@ -13,9 +20,7 @@ import {
   providerUserAgent,
   readProviderJsonBody,
 } from "../provider-runtime.ts";
-
-/** The token endpoint is a webservice on the API host, not the account host. */
-const withingsTokenUrl = "https://wbsapi.withings.net/v2/oauth2";
+import { withingsTokenUrl } from "./constants.ts";
 
 interface WithingsTokenRequest {
   /** Grant-specific form fields; `action=requesttoken` is added here. */
@@ -62,8 +67,6 @@ export const oauth: ProviderOAuthRuntime = {
         client_id: input.clientConfig.clientId,
         client_secret: input.clientConfig.clientSecret ?? "",
       },
-      // The definition's token endpoint is the same URL; a provider-supplied
-      // override is not possible here, so the stored endpoint is reused.
       tokenUrl: withingsTokenUrl,
       fetcher: input.fetcher,
       createError: input.createError,
@@ -125,12 +128,15 @@ async function requestWithingsToken(input: WithingsTokenRequest): Promise<OAuthT
       refreshToken: optionalString(body.refresh_token),
       tokenType: optionalString(body.token_type) ?? "Bearer",
       expiresAt: expiresAtFromLifetime(body.expires_in),
+      // Withings reports `userid` and `expires_in` as strings as well as numbers
+      // depending on the grant, so both are read as scalars; reading them as
+      // numbers would silently drop them from the connection metadata.
       metadata: compactObject({
         // Comma-separated grants as Withings reports them; the shared refresh
         // service reads this field back for display.
         scope: optionalString(body.scope),
-        expires_in: optionalNumber(body.expires_in),
-        userid: optionalNumber(body.userid),
+        expires_in: optionalNumberLike(body.expires_in),
+        userid: optionalScalarString(body.userid),
       }),
     };
   } finally {

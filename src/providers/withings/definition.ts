@@ -1,6 +1,7 @@
 import type { ProviderDefinition } from "../../core/types.ts";
 
 import { withingsActions } from "./actions.ts";
+import { withingsTokenUrl } from "./constants.ts";
 
 const service = "withings";
 
@@ -25,8 +26,7 @@ export const provider: ProviderDefinition = {
       authorizationUrl: "https://account.withings.com/oauth2_user/authorize2",
       // The token endpoint is a webservice on the API host and requires
       // `action=requesttoken`; provider-local runtime `oauth` handles both grants.
-      // Kept as a literal so the catalog never loads the OAuth runtime module.
-      tokenUrl: "https://wbsapi.withings.net/v2/oauth2",
+      tokenUrl: withingsTokenUrl,
       scopes: withingsOauthScopes,
       requiredScopes: ["user.info"],
       scopeSeparator: ",",

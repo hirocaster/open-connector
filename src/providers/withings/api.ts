@@ -2,6 +2,7 @@ import type { QueryValue } from "../../core/request.ts";
 import type { ProviderFetch } from "../provider-runtime.ts";
 
 import { optionalNumber, optionalRecord, optionalString } from "../../core/cast.ts";
+import { queryParams } from "../../core/request.ts";
 import {
   ProviderRequestError,
   providerInputError,
@@ -10,9 +11,7 @@ import {
   readProviderJsonBody,
   runProviderRequest,
 } from "../provider-runtime.ts";
-
-/** Withings serves every webservice from this host; the account OAuth UI lives on account.withings.com. */
-export const withingsApiBaseUrl = "https://wbsapi.withings.net";
+import { withingsApiBaseUrl } from "./constants.ts";
 
 /**
  * Whether a request proves a stored credential (validate) or runs an action
@@ -21,15 +20,15 @@ export const withingsApiBaseUrl = "https://wbsapi.withings.net";
  */
 export type WithingsRequestPhase = "validate" | "execute";
 
-export interface WithingsActionRequest {
+interface WithingsActionRequest {
   /** Service action name sent as the `action` form field, such as `getmeas`. */
   action: string;
   /** Service path under the base URL. `measure` and `notify` have no `/v2/` prefix. */
   path: string;
   /** Form fields other than `action`; undefined, null, and empty values are dropped. */
   fields?: Record<string, QueryValue>;
-  /** Bearer token; the token endpoint (`v2/oauth2`) is called without one. */
-  accessToken?: string;
+  /** Bearer token for the connected account. Every webservice call carries one. */
+  accessToken: string;
   fetcher: ProviderFetch;
   phase: WithingsRequestPhase;
   signal?: AbortSignal;
@@ -45,22 +44,15 @@ export interface WithingsActionRequest {
  */
 export async function requestWithingsAction(input: WithingsActionRequest): Promise<Record<string, unknown>> {
   const url = new URL(input.path, `${withingsApiBaseUrl}/`);
-  const fields: Record<string, string> = { action: input.action };
-  for (const [key, value] of Object.entries(input.fields ?? {})) {
-    if (value === undefined || value === null || value === "") {
-      continue;
-    }
-    fields[key] = String(value);
-  }
+  // `action` goes last so a field of the same name cannot shadow the RPC action.
+  const fields: Record<string, string> = { ...queryParams(input.fields ?? {}), action: input.action };
 
   const headers: Record<string, string> = {
     "accept": "application/json",
     "content-type": "application/x-www-form-urlencoded",
     "user-agent": providerUserAgent,
+    "authorization": `Bearer ${input.accessToken}`,
   };
-  if (input.accessToken) {
-    headers.authorization = `Bearer ${input.accessToken}`;
-  }
 
   return runProviderRequest({ label: "Withings", signal: input.signal }, async (signal) => {
     const response = await input.fetcher(url, {
@@ -69,6 +61,17 @@ export async function requestWithingsAction(input: WithingsActionRequest): Promi
       body: new URLSearchParams(fields),
       signal,
     });
+    // Withings itself always answers 200 and reports failures in the envelope, so a
+    // non-2xx status comes from an intermediary (CDN, gateway) and its body is not
+    // the Withings envelope. Read the status before parsing, or a 429 HTML body
+    // would be reported as a 502 invalid JSON instead of a retryable rate limit.
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new ProviderRequestError(
+        response.status,
+        `Withings ${input.path} request failed with HTTP ${response.status}`,
+      );
+    }
     const payload = await readProviderJsonBody(response, {
       emptyBody: {},
       invalidJsonMessage: `Withings ${input.path} returned invalid JSON`,
@@ -81,10 +84,6 @@ export async function requestWithingsAction(input: WithingsActionRequest): Promi
     if (status === undefined) {
       throw providerResponseError(`Withings ${input.path} response is missing a status`);
     }
-    // A non-2xx status comes from an intermediary, not from Withings, which always answers 200.
-    if (!response.ok) {
-      throw new ProviderRequestError(response.status, describeWithingsFailure(status, envelope));
-    }
     if (status !== 0) {
       throw mapWithingsStatus(status, envelope, input.phase);
     }
@@ -94,11 +93,6 @@ export async function requestWithingsAction(input: WithingsActionRequest): Promi
     }
     return body;
   });
-}
-
-function describeWithingsFailure(status: number, envelope: Record<string, unknown>): string {
-  const detail = optionalString(envelope.error);
-  return `Withings request failed (status ${status})${detail ? `: ${detail}` : ""}`;
 }
 
 /** Status families from the Withings "Response Status" table, as [first, last] ranges. */
@@ -156,7 +150,8 @@ function mapWithingsStatus(
   envelope: Record<string, unknown>,
   phase: WithingsRequestPhase,
 ): ProviderRequestError {
-  const message = describeWithingsFailure(status, envelope);
+  const detail = optionalString(envelope.error);
+  const message = `Withings request failed (status ${status})${detail ? `: ${detail}` : ""}`;
 
   if (inStatusRanges(status, withingsAuthenticationStatuses) || withingsUnauthorizedStatuses.includes(status)) {
     // A validator run must report a rejected credential as invalid input.

@@ -20,6 +20,7 @@ describe("Withings measurement requests", () => {
             measuregrps: [
               {
                 grpid: 12345,
+                attrib: 0,
                 date: 1735693200,
                 measures: [
                   { type: 1, value: 72400, unit: -3 },
@@ -40,6 +41,7 @@ describe("Withings measurement requests", () => {
           measuredAt: "2025-01-01T01:00:00.000Z",
           timestamp: 1735693200,
           groupId: 12345,
+          attribution: 0,
           meastype: 1,
           name: "Weight",
           unit: "kg",
@@ -49,6 +51,7 @@ describe("Withings measurement requests", () => {
           measuredAt: "2025-01-01T01:00:00.000Z",
           timestamp: 1735693200,
           groupId: 12345,
+          attribution: 0,
           meastype: 6,
           name: "Fat Ratio",
           unit: "%",
@@ -62,14 +65,45 @@ describe("Withings measurement requests", () => {
     });
   });
 
-  it("sends the filter fields as a form body, not as a query string", async () => {
+  it("sends the filter fields as a form body and returns the next page cursor", async () => {
     const bodies: string[] = [];
-    await withingsActionHandlers.get_measurements!(
-      { meastype: 1, lastupdate: 1735689600, offset: 10, category: 1 },
+    const output = await withingsActionHandlers.get_measurements!(
+      { meastypes: [1], lastupdate: 1735689600, offset: 10, category: 1 },
       context(formRecordingFetcher(bodies, { status: 0, body: { measuregrps: [], more: 1, offset: 20 } })),
     );
 
-    expect(bodies).toEqual(["action=getmeas&meastypes=1&lastupdate=1735689600&offset=10&category=1"]);
+    expect(bodies).toEqual(["meastypes=1&lastupdate=1735689600&offset=10&category=1&action=getmeas"]);
+    expect(output).toMatchObject({ more: true, nextOffset: 20 });
+  });
+
+  it("leaves out a group Withings attributes to another user of a shared scale", async () => {
+    const output = await withingsActionHandlers.get_measurements!(
+      {},
+      context(
+        jsonFetcher({
+          status: 0,
+          body: {
+            measuregrps: [
+              { grpid: 1, attrib: 1, date: 1735693200, measures: [{ type: 1, value: 55000, unit: -3 }] },
+              { grpid: 2, attrib: 0, date: 1735693300, measures: [{ type: 1, value: 72400, unit: -3 }] },
+            ],
+          },
+        }),
+      ),
+    );
+
+    expect(output).toMatchObject({ measurements: [{ groupId: 2, attribution: 0, value: 72.4 }] });
+    expect((output as { measurements: unknown[] }).measurements).toHaveLength(1);
+  });
+
+  it("asks for real measurements when category is omitted", async () => {
+    const bodies: string[] = [];
+    await withingsActionHandlers.get_measurements!(
+      {},
+      context(formRecordingFetcher(bodies, { status: 0, body: { measuregrps: [] } })),
+    );
+
+    expect(bodies).toEqual(["category=1&action=getmeas"]);
   });
 
   it("reports an unknown measurement type instead of dropping it", async () => {
@@ -110,6 +144,34 @@ describe("Withings envelope errors", () => {
     await expect(
       fetchWithingsAccountProfile("bad-token", jsonFetcher({ status: 401, body: {}, error: "invalid_token" })),
     ).rejects.toMatchObject({ status: 400, message: "Withings request failed (status 401): invalid_token" });
+  });
+
+  it("keeps an intermediary's HTTP status instead of calling it a malformed body", async () => {
+    const fetcher: ProviderFetch = async () =>
+      new Response("Too Many Requests", { status: 429, headers: { "content-type": "text/plain" } });
+
+    await expect(withingsActionHandlers.get_measurements!({}, context(fetcher))).rejects.toMatchObject({
+      status: 429,
+      message: "Withings measure request failed with HTTP 429",
+    });
+  });
+
+  it("maps an execute-phase bad token to 401, not the validator's 400", async () => {
+    await expect(
+      withingsActionHandlers.get_measurements!(
+        {},
+        context(jsonFetcher({ status: 401, body: {}, error: "invalid_token" })),
+      ),
+    ).rejects.toMatchObject({ status: 401 });
+  });
+
+  it("maps Withings' own timeout and invalid-parameter statuses", async () => {
+    await expect(
+      withingsActionHandlers.get_measurements!({}, context(jsonFetcher({ status: 522, body: {} }))),
+    ).rejects.toMatchObject({ status: 504 });
+    await expect(
+      withingsActionHandlers.get_measurements!({}, context(jsonFetcher({ status: 503, body: {} }))),
+    ).rejects.toMatchObject({ status: 400 });
   });
 
   it("reports a malformed envelope as an upstream failure", async () => {
@@ -165,7 +227,16 @@ describe("Withings activity requests", () => {
           status: 0,
           body: {
             activities: [
-              { date: "2026-08-01", timezone: "Asia/Tokyo", steps: 6200, distance: 3.4, totalcalories: 2100 },
+              {
+                date: "2026-08-01",
+                timezone: "Asia/Tokyo",
+                steps: 6200,
+                distance: 3.4,
+                totalcalories: 2100,
+                hr_average: 72,
+                hr_min: 55,
+                hr_max: 121,
+              },
             ],
             more: true,
             offset: 200,
@@ -174,9 +245,21 @@ describe("Withings activity requests", () => {
       ),
     );
 
-    expect(bodies).toEqual(["action=getactivity&startdateymd=2026-08-01&enddateymd=2026-08-02"]);
+    expect(bodies).toEqual([
+      "startdateymd=2026-08-01&enddateymd=2026-08-02&data_fields=steps%2Cdistance%2Celevation%2Csoft%2Cmoderate%2Cintense%2Cactive%2Ccalories%2Ctotalcalories%2Chr_average%2Chr_min%2Chr_max&action=getactivity",
+    ]);
     expect(output).toMatchObject({
-      activities: [{ date: "2026-08-01", steps: 6200, distance: 3.4, totalcalories: 2100, hrAverage: null }],
+      activities: [
+        {
+          date: "2026-08-01",
+          steps: 6200,
+          distance: 3.4,
+          totalcalories: 2100,
+          hrAverage: 72,
+          hrMin: 55,
+          hrMax: 121,
+        },
+      ],
       more: true,
       nextOffset: 200,
     });
@@ -189,6 +272,50 @@ describe("Withings activity requests", () => {
         context(jsonFetcher({ status: 0, body: { activities: [] } })),
       ),
     ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it("accepts the bare activity object Withings returns for a single day", async () => {
+    const output = await withingsActionHandlers.list_activity!(
+      { startDate: "2026-08-01", endDate: "2026-08-01" },
+      context(jsonFetcher({ status: 0, body: { date: "2026-08-01", steps: 6200, timezone: "Asia/Tokyo" } })),
+    );
+
+    expect(output).toMatchObject({
+      activities: [{ date: "2026-08-01", steps: 6200, timezone: "Asia/Tokyo" }],
+      more: false,
+      nextOffset: null,
+    });
+  });
+
+  it("sends every normalized activity field when dataFields is omitted", async () => {
+    const bodies: string[] = [];
+    await withingsActionHandlers.list_activity!(
+      { startDate: "2026-08-01", endDate: "2026-08-07" },
+      context(formRecordingFetcher(bodies, { status: 0, body: { activities: [] } })),
+    );
+
+    // `getactivity` returns only the listed fields, so the default must be explicit.
+    expect(bodies).toEqual([
+      "startdateymd=2026-08-01&enddateymd=2026-08-07&data_fields=steps%2Cdistance%2Celevation%2Csoft%2Cmoderate%2Cintense%2Cactive%2Ccalories%2Ctotalcalories%2Chr_average%2Chr_min%2Chr_max&action=getactivity",
+    ]);
+  });
+
+  it("rejects a reversed date window", async () => {
+    await expect(
+      withingsActionHandlers.list_activity!(
+        { startDate: "2026-08-10", endDate: "2026-08-01" },
+        context(jsonFetcher({ status: 0, body: { activities: [] } })),
+      ),
+    ).rejects.toMatchObject({ status: 400, message: "endDate must not be earlier than startDate" });
+  });
+
+  it("reports null nextOffset on the last page even though Withings echoes offset", async () => {
+    const output = await withingsActionHandlers.get_measurements!(
+      {},
+      context(jsonFetcher({ status: 0, body: { measuregrps: [], more: 0, offset: 0 } })),
+    );
+
+    expect(output).toMatchObject({ more: false, nextOffset: null });
   });
 });
 
@@ -220,7 +347,41 @@ describe("Withings token requests", () => {
       accessToken: "new-access",
       refreshToken: "new-refresh",
       tokenType: "Bearer",
-      metadata: { scope: "user.metrics,user.activity", userid: 3537173 },
+      metadata: { scope: "user.metrics,user.activity", userid: "3537173" },
+    });
+    expect(result.expiresAt).toBeDefined();
+  });
+
+  it("exchanges an authorization code and keeps a string userid", async () => {
+    const bodies: string[] = [];
+    const result = await oauth.exchangeCode!({
+      code: "auth-code",
+      clientConfig: clientConfig(),
+      redirectUri: "https://localhost/oauth/callback",
+      tokenUrl: "https://wbsapi.withings.net/v2/oauth2",
+      fetcher: formRecordingFetcher(bodies, {
+        status: 0,
+        body: {
+          // Withings documents `userid` as a string on the token response.
+          userid: "3537173",
+          access_token: "access-1",
+          refresh_token: "refresh-1",
+          scope: "user.metrics,user.activity",
+          expires_in: "10800",
+          token_type: "Bearer",
+        },
+      }),
+      createError: (message) => new Error(message),
+    });
+
+    expect(bodies).toEqual([
+      "action=requesttoken&grant_type=authorization_code&code=auth-code&redirect_uri=https%3A%2F%2Flocalhost%2Foauth%2Fcallback&client_id=client-1&client_secret=secret-1",
+    ]);
+    expect(result).toMatchObject({
+      accessToken: "access-1",
+      refreshToken: "refresh-1",
+      tokenType: "Bearer",
+      metadata: { userid: "3537173", expires_in: 10800, scope: "user.metrics,user.activity" },
     });
     expect(result.expiresAt).toBeDefined();
   });

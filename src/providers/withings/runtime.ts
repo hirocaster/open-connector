@@ -18,6 +18,7 @@ import {
   requiredInputString,
 } from "../provider-runtime.ts";
 import { requestWithingsAction } from "./api.ts";
+import { withingsActivityFields } from "./constants.ts";
 
 type WithingsActionHandler = ProviderRuntimeHandler<OAuthProviderContext>;
 
@@ -29,10 +30,11 @@ const withingsMeasurePath = "measure";
 const withingsActivityPath = "v2/measure";
 
 /**
- * Display name and unit for the Withings `meastype` values this connector
- * labels. The value returned by the API is already scaled by its `unit`
- * exponent into the unit named here, so this table only describes the result.
- * Types missing from the table keep their numeric type and no unit.
+ * Display name and unit for the `meastype` values a weight tracker reads: body
+ * composition, blood pressure, heart rate, and SpO2. The value returned by the
+ * API is already scaled by its `unit` exponent into the unit named here, so this
+ * table only describes the result. Every other type keeps its numeric type and
+ * no unit, so an unlisted type is still reported rather than dropped.
  *
  * Source: Withings API reference, Measure - Getmeas `meastype` table.
  */
@@ -45,39 +47,14 @@ const withingsMeasureTypes: Readonly<Record<number, { name: string; unit?: strin
   9: { name: "Diastolic Blood Pressure", unit: "mmHg" },
   10: { name: "Systolic Blood Pressure", unit: "mmHg" },
   11: { name: "Heart Pulse", unit: "bpm" },
-  12: { name: "Temperature", unit: "°C" },
   54: { name: "SpO2", unit: "%" },
-  71: { name: "Body Temperature", unit: "°C" },
-  73: { name: "Skin Temperature", unit: "°C" },
   76: { name: "Muscle Mass", unit: "kg" },
   77: { name: "Hydration", unit: "kg" },
   88: { name: "Bone Mass", unit: "kg" },
-  91: { name: "Pulse Wave Velocity", unit: "m/s" },
-  123: { name: "VO2 Max", unit: "ml/min/kg" },
   130: { name: "Atrial Fibrillation Result" },
-  135: { name: "QRS Interval", unit: "ms" },
-  136: { name: "PR Interval", unit: "ms" },
-  137: { name: "QT Interval", unit: "ms" },
-  138: { name: "Corrected QT Interval", unit: "ms" },
-  139: { name: "Atrial Fibrillation Result from PPG" },
-  147: { name: "Urinary pH", unit: "pH" },
-  148: { name: "Urine Specific Gravity" },
-  151: { name: "Urinary Nitrites", unit: "µmol/L" },
-  155: { name: "Vascular Age", unit: "years" },
   168: { name: "Extracellular Water", unit: "kg" },
   169: { name: "Intracellular Water", unit: "kg" },
   170: { name: "Visceral Fat" },
-  182: { name: "Blood Glucose", unit: "mg/dL" },
-  204: { name: "Urinary Ketones", unit: "mmol/L" },
-  205: { name: "Urinary Vitamin C", unit: "mmol/L" },
-  226: { name: "Basal Metabolic Rate", unit: "kcal/day" },
-  227: { name: "Metabolic Age", unit: "years" },
-  229: { name: "Electrochemical Skin Conductance", unit: "µS" },
-  248: { name: "Urinary Calcium", unit: "mmol/L" },
-  249: { name: "Urinary Creatinine", unit: "mmol/L" },
-  251: { name: "Urinary Calcium/Creatinine Ratio", unit: "mmol/mmol" },
-  302: { name: "SpO2", unit: "%" },
-  303: { name: "Heart Pulse", unit: "bpm" },
 };
 
 /** Action handlers keyed by provider-local action name. */
@@ -128,11 +105,13 @@ export async function fetchWithingsAccountProfile(
       accountId: profile.userId,
       displayName,
     },
+    // `compactObject` drops `undefined` only, so nullable profile fields are
+    // converted first; a missing timezone must not be stored as a `null` key.
     metadata: compactObject({
       withingsUserId: profile.userId,
-      timezone: profile.timezone,
-      gender: profile.gender,
-      birthdate: profile.birthdate,
+      timezone: profile.timezone ?? undefined,
+      gender: profile.gender ?? undefined,
+      birthdate: profile.birthdate ?? undefined,
     }),
   };
 }
@@ -199,11 +178,20 @@ interface WithingsMeasurement {
   measuredAt: string | null;
   timestamp: number;
   groupId: number | null;
+  /** Withings attribution code for the group the measurement came from. */
+  attribution: number | null;
   meastype: number;
   name: string;
   unit: string | null;
   value: number;
 }
+
+/**
+ * Attribution codes Withings reports for a measure group. `1` means the device
+ * reading may belong to another user of the same scale, so it must not be
+ * reported as this account's measurement.
+ */
+const withingsAmbiguousAttribution = 1;
 
 async function getWithingsMeasurements(
   input: Record<string, unknown>,
@@ -220,7 +208,10 @@ async function getWithingsMeasurements(
     throw providerInputError("enddate must not be earlier than startdate");
   }
   const offset = readOffset(input.offset);
-  const category = readCategory(input.category);
+  // Withings documents no default for `category`, and it also returns the user's
+  // objectives (2) when the filter is absent, so a weight tracker would see goal
+  // weights mixed into the measured ones. Ask for real measurements explicitly.
+  const category = readCategory(input.category) ?? 1;
 
   const body = await requestWithingsAction({
     action: "getmeas",
@@ -242,6 +233,12 @@ async function getWithingsMeasurements(
   const measurements: WithingsMeasurement[] = [];
   for (const group of objectArray(body.measuregrps, "measuregrps", providerResponseError)) {
     const groupId = optionalNumber(group.grpid) ?? null;
+    const attribution = optionalNumber(group.attrib) ?? null;
+    // A shared scale records a reading that may belong to another account; it is
+    // not this account's measurement and must not be reported as one.
+    if (attribution === withingsAmbiguousAttribution) {
+      continue;
+    }
     const timestamp = optionalNumber(group.date);
     if (timestamp === undefined) {
       throw providerResponseError("Withings measure group is missing its date");
@@ -258,6 +255,7 @@ async function getWithingsMeasurements(
         measuredAt: unixSecondsToIso(timestamp),
         timestamp,
         groupId,
+        attribution,
         meastype,
         name: type?.name ?? `Measure type ${meastype}`,
         unit: type?.unit ?? null,
@@ -271,7 +269,7 @@ async function getWithingsMeasurements(
     timezone: optionalString(body.timezone) ?? null,
     updatetime: optionalNumber(body.updatetime) ?? null,
     more: hasMoreRows(body.more),
-    nextOffset: optionalNumber(body.offset) ?? null,
+    nextOffset: nextPageOffset(body),
   };
 }
 
@@ -304,6 +302,10 @@ async function listWithingsActivity(input: Record<string, unknown>, context: OAu
   if (lastupdate === undefined && (!startdateymd || !enddateymd)) {
     throw providerInputError("Provide startDate and endDate, or lastupdate");
   }
+  // Validated YYYY-MM-DD strings compare correctly as text.
+  if (startdateymd !== undefined && enddateymd !== undefined && enddateymd < startdateymd) {
+    throw providerInputError("endDate must not be earlier than startDate");
+  }
   const offset = readOffset(input.offset);
   const dataFields = readActivityFields(input.dataFields);
 
@@ -319,34 +321,58 @@ async function listWithingsActivity(input: Record<string, unknown>, context: OAu
       enddateymd,
       lastupdate,
       offset,
-      data_fields: dataFields && dataFields.length > 0 ? dataFields.join(",") : undefined,
+      // `getactivity` returns only the fields listed here, so omitting the
+      // parameter would come back with every metric missing.
+      data_fields: (dataFields && dataFields.length > 0 ? dataFields : withingsActivityFields).join(","),
     },
   });
 
-  const activities: WithingsActivity[] = objectArray(body.activities, "activities", providerResponseError).map(
-    (activity) => ({
-      date: requiredResponseString(activity.date, "Withings activity date"),
-      timezone: optionalString(activity.timezone) ?? null,
-      steps: optionalNumber(activity.steps) ?? null,
-      distance: optionalNumber(activity.distance) ?? null,
-      elevation: optionalNumber(activity.elevation) ?? null,
-      soft: optionalNumber(activity.soft) ?? null,
-      moderate: optionalNumber(activity.moderate) ?? null,
-      intense: optionalNumber(activity.intense) ?? null,
-      active: optionalNumber(activity.active) ?? null,
-      calories: optionalNumber(activity.calories) ?? null,
-      totalcalories: optionalNumber(activity.totalcalories) ?? null,
-      hrAverage: optionalNumber(activity.hr_average) ?? null,
-      hrMin: optionalNumber(activity.hr_min) ?? null,
-      hrMax: optionalNumber(activity.hr_max) ?? null,
-    }),
-  );
+  const activities: WithingsActivity[] = readActivityRows(body).map((activity) => ({
+    date: requiredResponseString(activity.date, "Withings activity date"),
+    timezone: optionalString(activity.timezone) ?? null,
+    steps: optionalNumber(activity.steps) ?? null,
+    distance: optionalNumber(activity.distance) ?? null,
+    elevation: optionalNumber(activity.elevation) ?? null,
+    soft: optionalNumber(activity.soft) ?? null,
+    moderate: optionalNumber(activity.moderate) ?? null,
+    intense: optionalNumber(activity.intense) ?? null,
+    active: optionalNumber(activity.active) ?? null,
+    calories: optionalNumber(activity.calories) ?? null,
+    totalcalories: optionalNumber(activity.totalcalories) ?? null,
+    hrAverage: optionalNumber(activity.hr_average) ?? null,
+    hrMin: optionalNumber(activity.hr_min) ?? null,
+    hrMax: optionalNumber(activity.hr_max) ?? null,
+  }));
 
   return {
     activities,
     more: hasMoreRows(body.more),
-    nextOffset: optionalNumber(body.offset) ?? null,
+    nextOffset: nextPageOffset(body),
   };
+}
+
+/**
+ * Read the activity rows of a response. Withings answers a single-day window with
+ * one bare activity object instead of an `activities` list, so that shape is
+ * wrapped as a one-row page rather than rejected.
+ */
+function readActivityRows(body: Record<string, unknown>): Array<Record<string, unknown>> {
+  if (Array.isArray(body.activities)) {
+    return objectArray(body.activities, "activities", providerResponseError);
+  }
+  if (typeof body.date === "string") {
+    return [body];
+  }
+  throw providerResponseError("Withings activity response is missing the activities list");
+}
+
+/**
+ * The offset for the next page, or null on the last page. Withings echoes an
+ * `offset` even when `more` is 0, so reporting it unchanged would send a caller
+ * that pages on `nextOffset` alone back to the same page forever.
+ */
+function nextPageOffset(body: Record<string, unknown>): number | null {
+  return hasMoreRows(body.more) ? (optionalNumber(body.offset) ?? null) : null;
 }
 
 /**
@@ -377,29 +403,20 @@ function unixSecondsToIso(value: unknown): string | null {
 }
 
 function readMeasureTypes(input: Record<string, unknown>): number[] {
-  const types: number[] = [];
-  const single = input.meastype;
-  if (single !== undefined) {
-    types.push(readMeasureType(single, "meastype"));
-  }
   const list = input.meastypes;
-  if (list !== undefined) {
-    if (!Array.isArray(list)) {
-      throw providerInputError("meastypes must be an array of measure type integers");
-    }
-    for (const item of list) {
-      types.push(readMeasureType(item, "meastypes item"));
-    }
+  if (list === undefined) {
+    return [];
   }
-  return types;
-}
-
-function readMeasureType(value: unknown, fieldName: string): number {
-  const type = optionalNumber(value);
-  if (type === undefined || !Number.isInteger(type) || type < 1) {
-    throw providerInputError(`${fieldName} must be a positive measure type integer`);
+  if (!Array.isArray(list)) {
+    throw providerInputError("meastypes must be an array of measure type integers");
   }
-  return type;
+  return list.map((item) => {
+    const type = optionalNumber(item);
+    if (type === undefined || !Number.isInteger(type) || type < 1) {
+      throw providerInputError("meastypes item must be a positive measure type integer");
+    }
+    return type;
+  });
 }
 
 function readActivityFields(value: unknown): string[] | undefined {
@@ -413,14 +430,7 @@ function readActivityFields(value: unknown): string[] | undefined {
 }
 
 function readOffset(value: unknown): number | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-  const offset = optionalNumber(value);
-  if (offset === undefined || !Number.isInteger(offset) || offset < 0) {
-    throw providerInputError("offset must be a non-negative integer");
-  }
-  return offset;
+  return readNonNegativeInteger(value, "offset");
 }
 
 /** `category` is 1 for real measures and 2 for user objectives. */
@@ -436,14 +446,18 @@ function readCategory(value: unknown): number | undefined {
 }
 
 function readUnixSeconds(value: unknown, fieldName: string): number | undefined {
+  return readNonNegativeInteger(value, `${fieldName} must be a UNIX timestamp in seconds`);
+}
+
+function readNonNegativeInteger(value: unknown, message: string): number | undefined {
   if (value === undefined) {
     return undefined;
   }
-  const seconds = optionalNumber(value);
-  if (seconds === undefined || !Number.isInteger(seconds) || seconds < 0) {
-    throw providerInputError(`${fieldName} must be a UNIX timestamp in seconds`);
+  const number = optionalNumber(value);
+  if (number === undefined || !Number.isInteger(number) || number < 0) {
+    throw providerInputError(message);
   }
-  return seconds;
+  return number;
 }
 
 function readYearMonthDay(value: unknown, fieldName: string): string | undefined {
