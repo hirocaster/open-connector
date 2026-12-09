@@ -158,7 +158,7 @@ async function getWithingsUserInfo(input: WithingsProfileRequest): Promise<Withi
   }
 
   const firstMeasure = optionalRecord(user.firstmeasure);
-  const genderCode = optionalNumber(user.gender);
+  const genderCode = optionalNumberLike(user.gender);
 
   return {
     userId: String(userId),
@@ -394,7 +394,9 @@ function hasMoreRows(value: unknown): boolean {
 }
 
 function unixSecondsToIso(value: unknown): string | null {
-  const seconds = optionalNumber(value);
+  // Withings reports timestamps as numbers or numeric strings depending on the
+  // webservice and the account, so both are accepted here.
+  const seconds = optionalNumberLike(value);
   if (seconds === undefined) {
     return null;
   }

@@ -215,6 +215,46 @@ describe("Withings user profile", () => {
 
     expect(result.profile).toEqual({ accountId: "7", displayName: "HIB" });
   });
+
+  it("reads gender, birthdate, and created when Withings sends them as strings", async () => {
+    const result = await withingsActionHandlers.get_user_info!(
+      {},
+      context(
+        jsonFetcher({
+          status: 0,
+          body: {
+            user: { id: "757555", gender: "0", birthdate: "1331274198", created: "1331274198" },
+          },
+        }),
+      ),
+    );
+
+    // The profile endpoint reports these as numeric strings for some accounts;
+    // reading them as numbers silently dropped them.
+    expect(result).toMatchObject({
+      userId: "757555",
+      gender: "male",
+      birthdate: "2012-03-09T06:23:18.000Z",
+      createdAt: "2012-03-09T06:23:18.000Z",
+    });
+  });
+
+  it("keeps a profile field null when Withings omits it", async () => {
+    const result = await withingsActionHandlers.get_user_info!(
+      {},
+      context(jsonFetcher({ status: 0, body: { user: { id: 757555, created: 1331274198 } } })),
+    );
+
+    // The public getinfo payload often carries only id/created/firstmeasure.
+    expect(result).toMatchObject({
+      userId: "757555",
+      firstName: null,
+      gender: null,
+      birthdate: null,
+      timezone: null,
+      createdAt: "2012-03-09T06:23:18.000Z",
+    });
+  });
 });
 
 describe("Withings activity requests", () => {
