@@ -13,7 +13,7 @@ import {
   optionalScalarString,
   optionalString,
 } from "../../core/cast.ts";
-import { expiresAtFromLifetime } from "../../oauth/oauth-token.ts";
+import { describeCause, expiresAtFromLifetime } from "../../oauth/oauth-token.ts";
 import {
   createProviderTimeout,
   isAbortLikeError,
@@ -97,7 +97,11 @@ async function requestWithingsToken(input: WithingsTokenRequest): Promise<OAuthT
       if (timeout.didTimeout() || isAbortLikeError(error)) {
         throw input.createError("Withings token request timed out.");
       }
-      throw input.createError("Withings token request failed without an HTTP response.");
+      // A rejected fetch has no HTTP response to inspect, but the request may
+      // still have reached the provider before the connection failed. The cause
+      // (name, message, platform `cause.code`) is what tells ENETUNREACH apart
+      // from a DNS validation failure or a TLS failure.
+      throw input.createError(`Withings token request failed without an HTTP response: ${describeCause(error)}`);
     }
 
     let envelope: Record<string, unknown> = {};

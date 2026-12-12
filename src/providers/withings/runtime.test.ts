@@ -490,6 +490,23 @@ describe("Withings token requests", () => {
       }),
     ).rejects.toThrow(/status 503: invalid client id\/secret/);
   });
+
+  it("keeps the transport failure cause when the fetch rejects", async () => {
+    const failure = Object.assign(new TypeError("fetch failed"), { cause: { code: "ENETUNREACH" } });
+    await expect(
+      oauth.refreshAccessToken!({
+        refreshToken: "old-refresh",
+        clientConfig: clientConfig(),
+        metadata: {},
+        fetcher: async () => {
+          throw failure;
+        },
+        createError: (message) => new Error(message),
+      }),
+    ).rejects.toThrow(
+      "Withings token request failed without an HTTP response: TypeError: fetch failed (cause: ENETUNREACH)",
+    );
+  });
 });
 
 function clientConfig(): OAuthClientConfig {
